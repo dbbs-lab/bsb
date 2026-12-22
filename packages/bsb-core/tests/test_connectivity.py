@@ -1397,6 +1397,130 @@ class TestSegmentIntersection(
             "expected every cell to connect to itself",
         )
 
+    def _pair_counts(self, name):
+        pre_locs, post_locs = (
+            self.network.get_connectivity_set(name).load_connections().all()
+        )
+        pairs, counts = np.unique(
+            np.column_stack((pre_locs[:, 0], post_locs[:, 0])), axis=0, return_counts=True
+        )
+        return dict(zip(map(tuple, pairs), counts, strict=True)), pre_locs, post_locs
+
+    def _add_capped(self, name, contacts):
+        self.network.connectivity.add(
+            name,
+            dict(
+                strategy="bsb.connectivity.SegmentIntersection",
+                presynaptic=dict(cell_types=["test_cell_A"]),
+                postsynaptic=dict(cell_types=["test_cell_B"]),
+                contact_distance=10.0,
+                contacts=contacts,
+            ),
+        )
+
+    def test_contacts_cap(self):
+        self._add_capped("capped", 2)
+        self.network.compile()
+        uncapped, all_pre, all_post = self._pair_counts("intersect")
+        capped, pre_locs, post_locs = self._pair_counts("capped")
+        self.assertGreater(max(uncapped.values()), 2, "fixture must exceed the cap")
+        self.assertEqual(
+            {pair: min(2, n) for pair, n in uncapped.items()},
+            capped,
+            "every pair should keep min(cap, found) contacts",
+        )
+        found = set(map(tuple, np.column_stack((all_pre, all_post))))
+        kept = [tuple(row) for row in np.column_stack((pre_locs, post_locs))]
+        self.assertEqual(
+            len(kept), len(set(kept)), "contacts are drawn without replacement"
+        )
+        self.assertTrue(set(kept) <= found, "kept contacts must be found contacts")
+
+    def test_contacts_zero(self):
+        self._add_capped("none", 0)
+        self.network.compile()
+        # No pair is kept, so no connections are stored and no set is created.
+        self.assertNotIn("none", [cs.tag for cs in self.network.get_connectivity_sets()])
+        self.assertIn(
+            "intersect", [cs.tag for cs in self.network.get_connectivity_sets()]
+        )
+
+
+class _FakeDistribution:
+    """Stands in for a `Distribution`, returning fixed caps in pair order."""
+
+    def __init__(self, caps):
+        self.caps = np.asarray(caps, dtype=float)
+
+    def draw(self, n, rng=None):
+        assert n == len(self.caps), "one cap must be drawn per pair"
+        return self.caps
+
+
+class TestCapContacts(NumpyTestCase, unittest.TestCase):
+    """Unit checks of the per pair contact selection of `SegmentIntersection`."""
+
+    def setUp(self):
+        # Three pairs, by global id: (10, 20) with 4 contacts, (10, 21) with 1
+        # contact and (11, 20) with 3 contacts. Local index i maps to id 10 + i on
+        # the pre side and 20 + i on the post side.
+        self.pre = np.array(
+            [[0, 0, i] for i in range(4)] + [[0, 1, 0]] + [[1, 2, i] for i in range(3)]
+        )
+        self.post = np.array(
+            [[0, 5, i] for i in range(4)] + [[1, 6, 0]] + [[0, 7, i] for i in range(3)]
+        )
+        self.pre_ids = np.array([10, 11])
+        self.post_ids = np.array([20, 21])
+
+    def _cap(self, caps, pre=None, post=None, seed=0):
+        from bsb.connectivity.detailed.segment_intersection import _cap_contacts
+
+        return _cap_contacts(
+            self.pre if pre is None else pre,
+            self.post if post is None else post,
+            self.pre_ids,
+            self.post_ids,
+            _FakeDistribution(caps),
+            np.random.default_rng(seed),
+        )
+
+    def _counts(self, pre, post):
+        pairs = [
+            (self.pre_ids[a], self.post_ids[b])
+            for a, b in zip(pre[:, 0], post[:, 0], strict=True)
+        ]
+        return {p: pairs.count(p) for p in set(pairs)}
+
+    def test_caps_each_pair(self):
+        pre, post = self._cap([2, 5, 3])
+        self.assertEqual({(10, 20): 2, (10, 21): 1, (11, 20): 3}, self._counts(pre, post))
+
+    def test_rounds_down_and_drops_non_positive(self):
+        pre, post = self._cap([1.9, 0.5, -2])
+        self.assertEqual({(10, 20): 1}, self._counts(pre, post))
+
+    def test_without_replacement(self):
+        for seed in range(20):
+            pre, post = self._cap([3, 1, 3], seed=seed)
+            rows = [tuple(r) for r in np.column_stack((pre, post))]
+            self.assertEqual(len(rows), len(set(rows)), "a contact was picked twice")
+
+    def test_picks_vary(self):
+        picks = {tuple(self._cap([1, 1, 1], seed=seed)[0][:, 2]) for seed in range(20)}
+        self.assertGreater(len(picks), 1, "the kept contacts should be random")
+
+    def test_independent_of_kernel_order(self):
+        perm = np.random.default_rng(7).permutation(len(self.pre))
+        a = self._cap([2, 1, 2], seed=3)
+        b = self._cap([2, 1, 2], pre=self.pre[perm], post=self.post[perm], seed=3)
+        self.assertClose(a[0], b[0])
+        self.assertClose(a[1], b[1])
+
+    def test_empty(self):
+        pre, post = self._cap([], pre=np.empty((0, 3), int), post=np.empty((0, 3), int))
+        self.assertEqual(0, len(pre))
+
 
 class TestPublicConnectionStrategies(unittest.TestCase):
     """

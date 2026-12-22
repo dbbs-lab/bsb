@@ -3,7 +3,7 @@ from bsb_native import connect_segments
 
 from ... import config
 from ...config import types
-from ..strategy import ConnectionStrategy
+from ..strategy import ConnectionStrategy, roi_key
 from .shared import Intersectional
 
 
@@ -33,18 +33,24 @@ class SegmentIntersection(Intersectional, ConnectionStrategy):
     :param seed: base seed for the ``affinity`` subsampling. It is combined with
         each cell's id, so a run is reproducible regardless of how the network is
         chunked or how the jobs are scheduled. Unused when ``affinity`` is 1.
+    :param contacts: distribution of the most synapses a pair of cells may form.
+        Drawn once per connected pair and rounded down; that many of the pair's
+        contacts are kept, picked at random without replacement, or all of them if
+        the pair has fewer. A pair that draws zero or less is not connected. Left
+        unset, every contact found is kept.
     """
 
     contact_distance = config.attr(type=types.float(min=0), default=0.0)
     favor_cache = config.attr(type=types.in_(["pre", "post"]), default="pre")
     seed = config.attr(type=int, required=False)
+    contacts = config.attr(type=types.distribution(), required=False)
 
     def connect(self, pre, post):
         for pre_set in pre.placement:
             for post_set in post.placement:
-                self._connect_sets(pre_set, post_set)
+                self._connect_sets(pre_set, post_set, roi_key(pre), roi_key(post))
 
-    def _connect_sets(self, pre_set, post_set):
+    def _connect_sets(self, pre_set, post_set, pre_roi, post_roi):
         pre_ms = self.presynaptic.morpho_loader(pre_set)
         post_ms = self.postsynaptic.morpho_loader(post_set)
         library, pre_idx, post_idx = _build_library(pre_ms, post_ms)
@@ -78,8 +84,79 @@ class SegmentIntersection(Intersectional, ConnectionStrategy):
             self.affinity,
             0 if self.seed is None else int(self.seed),
         )
+        if len(pre_locs) and self.contacts is not None:
+            # Keyed on the strategy, the cell type pair and the chunks involved, so
+            # every rank keeps the same contacts for the same chunk pair.
+            rng = self.get_rng(
+                key=(
+                    "connectivity",
+                    self.name,
+                    "contacts",
+                    pre_set.cell_type.name,
+                    post_set.cell_type.name,
+                    pre_roi,
+                    post_roi,
+                ),
+            )
+            pre_locs, post_locs = _cap_contacts(
+                pre_locs,
+                post_locs,
+                pre_set.load_ids(),
+                post_set.load_ids(),
+                self.contacts,
+                rng,
+            )
         if len(pre_locs):
             self.connect_cells(pre_set, post_set, pre_locs, post_locs)
+
+
+def _cap_contacts(pre_locs, post_locs, pre_ids, post_ids, contacts, rng):
+    """Keep at most a drawn number of contacts for each connected pair of cells.
+
+    One cap is drawn from `contacts` per pair and rounded down; that many of the
+    pair's contacts are kept, picked uniformly without replacement, or all of them
+    if the pair has fewer. Pairs whose cap is zero or less are dropped.
+
+    :param pre_locs: ``(K, 3)`` presynaptic ``[cell, branch, point]`` triples.
+    :param post_locs: ``(K, 3)`` postsynaptic triples, aligned with `pre_locs`.
+    :param pre_ids: global ids of the presynaptic cells, indexed by local index.
+    :param post_ids: global ids of the postsynaptic cells, indexed by local index.
+    :param contacts: distribution of the cap.
+    :type contacts: ~bsb.config._distributions.Distribution
+    :param rng: generator to draw the caps and the picks from.
+    :returns: the kept ``(pre_locs, post_locs)``.
+    """
+    pre_gid = np.asarray(pre_ids)[pre_locs[:, 0]]
+    post_gid = np.asarray(post_ids)[post_locs[:, 0]]
+    # Group the contacts by pair, in an order set by the cells' global ids and the
+    # contact locations, so the draws do not depend on the order the kernel
+    # emitted them in.
+    order = np.lexsort(
+        (
+            post_locs[:, 2],
+            post_locs[:, 1],
+            pre_locs[:, 2],
+            pre_locs[:, 1],
+            post_gid,
+            pre_gid,
+        )
+    )
+    pre_locs, post_locs = pre_locs[order], post_locs[order]
+    pre_gid, post_gid = pre_gid[order], post_gid[order]
+    n = len(order)
+    first = np.ones(n, dtype=bool)
+    first[1:] = (pre_gid[1:] != pre_gid[:-1]) | (post_gid[1:] != post_gid[:-1])
+    starts = np.flatnonzero(first)
+    counts = np.diff(np.append(starts, n))
+    pair = np.repeat(np.arange(len(starts)), counts)
+    caps = np.floor(np.asarray(contacts.draw(len(starts), rng), dtype=float))
+    caps = np.clip(caps, 0, counts)
+    # Shuffle the contacts within each pair and keep the first `cap` of each.
+    shuffled = np.lexsort((rng.random(n), pair))
+    rank = np.empty(n, dtype=np.int64)
+    rank[shuffled] = np.arange(n) - starts[pair[shuffled]]
+    keep = rank < caps[pair]
+    return pre_locs[keep], post_locs[keep]
 
 
 def _build_library(pre_ms, post_ms):

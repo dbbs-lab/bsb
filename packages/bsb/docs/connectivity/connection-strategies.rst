@@ -198,6 +198,11 @@ so the two are interchangeable.
 * :guilabel:`favor_cache`: which side builds the segment trees, ``"pre"`` (default) or
   ``"post"``. The trees are cached per morphology, so favor the side with fewer unique
   morphologies.
+* :guilabel:`contacts`: a number or a distribution giving the most synapses a pair of
+  cells may form. One value is drawn for each connected pair and rounded down; that many
+  of the pair's contacts are kept, picked at random without replacement, or all of them
+  if the pair has fewer. A pair that draws ``0`` or less is not connected. Left unset,
+  every contact found is kept.
 * :guilabel:`allow_autapses`: whether a cell may connect to itself when the presynaptic
   and postsynaptic cell types are the same. Defaults to ``false``.
 
@@ -241,4 +246,48 @@ This connects cells of type A to cells of type B wherever their branches pass wi
 
 .. note::
   :guilabel:`affinity` limits how many partner cells are kept, not how many contacts are
-  formed with each partner. Every contact found between a kept pair is emitted.
+  formed with each partner. To limit the contacts of each kept pair, set
+  :guilabel:`contacts`:
+
+.. tab-set-code::
+
+    .. code-block:: json
+
+        {
+          "A_to_B": {
+            "strategy": "bsb.connectivity.SegmentIntersection",
+            "presynaptic": {
+              "cell_types": [
+                "A"
+              ]
+            },
+            "postsynaptic": {
+              "cell_types": [
+                "B"
+              ]
+            },
+            "contact_distance": 3.0,
+            "contacts": {
+              "distribution": "norm",
+              "loc": 5,
+              "scale": 1
+            }
+          }
+        }
+
+    .. code-block:: python
+
+      config.connectivity.add(
+        "A_to_B",
+        strategy="bsb.connectivity.SegmentIntersection",
+        presynaptic=dict(cell_types=["A"]),
+        postsynaptic=dict(cell_types=["B"]),
+        contact_distance=3.0,
+        contacts=dict(distribution="norm", loc=5, scale=1),
+      )
+
+Here each pair of cells keeps at most about ``5`` of the contacts found between them.
+Unlike :class:`VoxelIntersection <bsb:bsb.connectivity.detailed.voxel_intersection.VoxelIntersection>`,
+which places exactly the drawn number of synapses and may place several on the same
+location, this strategy never keeps a contact twice, so a pair with fewer contacts than
+drawn keeps them all.

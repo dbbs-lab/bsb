@@ -6,6 +6,7 @@ from .. import config
 from .._util import merge_dicts
 from ..cell_types import CellType
 from ..connectivity import ConnectionStrategy
+from ..exceptions import LayoutError
 from ..placement import PlacementStrategy
 from ..postprocessing import AfterConnectivityHook, AfterPlacementHook
 from ..rng import RngRootNode
@@ -192,7 +193,10 @@ class Configuration:
                 "__unmanaged__", RegionGroup(children=list(unmanaged))
             )
             regions.append(r)
-        scaffold.topology = create_topology(regions, start, end)
+        with scaffold._comm.try_all(
+            LayoutError("Topology layout failed on different rank.")
+        ):
+            scaffold.topology = create_topology(regions, start, end)
 
     def _update_storage_node(self, storage):
         if self.storage.engine != storage.format:

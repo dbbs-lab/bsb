@@ -40,7 +40,7 @@ def _write_metadata(root: str, payload: dict) -> None:
 class FileSystemEngine(Engine):
     def __init__(self, root, comm):
         super().__init__(root, comm)
-        self._lock = MPILock.sync()
+        self._lock = MPILock.sync(comm.get_communicator())
         self._readonly = False
         self._upgrade_if_needed()
 
